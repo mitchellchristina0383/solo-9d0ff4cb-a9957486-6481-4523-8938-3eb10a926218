@@ -3,12 +3,20 @@
 A *build* is a process group created with ``start_new_session=True``.  One
 supervisor thread per build owns the whole lifecycle:
 
+* records every group member it observes (the leader may exit while children
+  live on, so membership is tracked by process group, not by PID);
 * pumps stdout/stderr through separate 32 KiB tail buffers (reading continues
   for as long as any group member holds the pipe open);
 * waits for either natural group exit or a cancellation request;
 * on cancellation: notifies the whole group (SIGTERM), waits out a grace
   period, then force-kills survivors (SIGKILL);
 * finishes only after the whole group has exited *and* both pipes reached EOF.
+
+Settlement is per group, never per leader: an uncancelled build succeeds only
+when **every** member reaped with exit code 0.  Any member that exited with a
+non-zero code or was killed by a signal makes the build fail, and the member's
+PID and exit reason are reported.  A cancelled build keeps the cancellation
+rules (its terminal state is ``cancelled`` regardless of member exit codes).
 
 Cancellation is idempotent: the API may be called any number of times but the
 shutdown sequence runs exactly once, and every caller observes the same
@@ -31,8 +39,8 @@ from pathlib import Path
 from typing import Optional
 
 from .buffers import TailBuffer
-from .procfs import group_alive, group_pids
-from .reaper import Reaper, describe_status
+from .procfs import group_pids
+from .reaper import Reaper, describe_status, exit_reason
 
 logger = logging.getLogger("buildsvc.build")
 
@@ -65,6 +73,7 @@ class CancellationInfo:
     force_killed_at: Optional[float] = None
     forced: Optional[bool] = None  # None = sequence not finished yet
     note: Optional[str] = None
+    log_streams_closed: Optional[bool] = None
 
 
 @dataclass
@@ -84,6 +93,7 @@ class Build:
     leader_exit: Optional[dict] = None
     error: Optional[str] = None
     cancel: Optional[CancellationInfo] = None
+    failed_members: list[dict] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self._proc: Optional[subprocess.Popen] = None
@@ -99,6 +109,10 @@ class Build:
         self._supervisor: Optional[threading.Thread] = None
         self._stdout_thread: Optional[threading.Thread] = None
         self._stderr_thread: Optional[threading.Thread] = None
+        # PID -> exit description (None until a status is known).
+        self._members: dict[int, Optional[dict]] = {}
+        self._members_lock = threading.Lock()
+        self._snapshot_lock = threading.Lock()
 
     # ------------------------------------------------------------------ start
     def start(self) -> None:
@@ -112,6 +126,8 @@ class Build:
         )
         self.pid = self._proc.pid
         self.pgid = self._proc.pid
+        # The leader itself is a member from the very first moment.
+        self._record_members([self.pid])
         # Detach the Python buffered wrappers and read at the OS level instead:
         # BufferedReader.read() on a pipe performs an internal readahead that
         # asks for more bytes than are currently available and blocks inside
@@ -208,10 +224,20 @@ class Build:
             return False
         return self._ready_count >= len(group_pids(self.pgid))
 
+    def _record_members(self, pids: list[int]) -> None:
+        """Remember every PID ever observed inside the build's group."""
+        with self._members_lock:
+            for pid in pids:
+                self._members.setdefault(pid, None)
+
     def _supervise(self) -> None:
         try:
             assert self.pgid is not None
-            while group_alive(self.pgid):
+            while True:
+                pids = group_pids(self.pgid)
+                self._record_members(pids)
+                if not pids:
+                    break  # whole group is gone
                 if self._cancel_event.is_set():
                     self._shutdown_group()
                     break
@@ -219,8 +245,8 @@ class Build:
 
             # Whole group is gone: wait for the pipes to reach EOF so that all
             # output, including teardown errors, is captured before reporting.
-            self._join_reader(self._stdout_thread)
-            self._join_reader(self._stderr_thread)
+            bounded = self._cancel_event.is_set()
+            self._await_streams(bounded=bounded)
         except Exception:
             logger.exception("supervisor crashed for %s", self.build_id)
             self.error = "supervisor error: " + traceback_text()
@@ -231,6 +257,9 @@ class Build:
         """Run exactly once per build: graceful notify, grace, then SIGKILL."""
         assert self.cancel is not None
         pgid = self.pgid
+        # Remember every member before signalling them; a member that exits
+        # quickly must still be attributable during settlement.
+        self._record_members(group_pids(pgid))
         now = time.time()
         self.cancel.notified_at = now
         logger.info("build %s: notifying group %s (SIGTERM)", self.build_id, pgid)
@@ -244,13 +273,13 @@ class Build:
 
         deadline = time.monotonic() + self.cancel.grace_seconds
         while time.monotonic() < deadline:
-            if not group_alive(pgid):
+            if not group_pids(pgid):
                 self.cancel.forced = False
                 logger.info("build %s: group exited within grace", self.build_id)
                 return
             time.sleep(POLL_INTERVAL)
 
-        if not group_alive(pgid):
+        if not group_pids(pgid):
             self.cancel.forced = False
             return
 
@@ -268,34 +297,113 @@ class Build:
 
         kill_deadline = time.monotonic() + KILL_WAIT_TIMEOUT
         while time.monotonic() < kill_deadline:
-            if not group_alive(pgid):
+            if not group_pids(pgid):
                 return
             time.sleep(POLL_INTERVAL)
         self.cancel.note = "group still visible in /proc after SIGKILL wait"
 
-    def _join_reader(self, thread: Optional[threading.Thread]) -> None:
-        if thread is not None:
-            thread.join(timeout=READER_JOIN_TIMEOUT)
+    def _await_streams(self, bounded: bool) -> None:
+        """Wait until both log pumps saw EOF.
+
+        For an uncancelled build this is unbounded: the group is gone, so its
+        inherited write ends must close; terminal state is not published
+        before the last byte is read.  For a cancelled build the wait is
+        bounded so a pathological group that survived SIGKILL cannot wedge
+        the supervisor; the outcome is recorded on the cancellation record.
+        """
+        deadline = time.monotonic() + READER_JOIN_TIMEOUT if bounded else None
+        closed = True
+        for thread in (self._stdout_thread, self._stderr_thread):
+            if thread is None:
+                continue
+            while thread.is_alive():
+                if deadline is None:
+                    thread.join(timeout=1.0)
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    closed = False
+                    break
+                thread.join(timeout=remaining)
+        if self.cancel is not None:
+            self.cancel.log_streams_closed = closed
+        if not closed:
+            self.cancel.note = (  # type: ignore[union-attr]
+                "log streams not closed within reader timeout"
+            )
 
     def _finalize(self) -> None:
-        raw = self.reaper.exit_status(self.pid) if self.pid is not None else None
-        if raw is not None:
-            self.leader_exit = describe_status(raw)
+        assert self.pgid is not None
+        pgid = self.pgid
+
+        # Make sure every member that has already exited is recorded.  The
+        # reaper attributes statuses by the process group read from the
+        # zombie's /proc entry *before* reaping it, so members that exited
+        # before the supervisor ever polled them are still counted here.
+        self.reaper.flush()
+        group_statuses = self.reaper.group_statuses(pgid)
+        with self._members_lock:
+            for pid, raw in group_statuses.items():
+                self._members[pid] = describe_status(raw)
+            members = dict(self._members)
+
+        raw_leader = self.reaper.exit_status(self.pid) if self.pid is not None else None
+        if raw_leader is not None:
+            self.leader_exit = describe_status(raw_leader)
             # Stop Popen from complaining about an un-waited child; the global
             # reaper is the designated waiter for every PID.
             if self._proc is not None:
-                if os.WIFEXITED(raw):
-                    self._proc.returncode = os.WEXITSTATUS(raw)
-                elif os.WIFSIGNALED(raw):
-                    self._proc.returncode = -os.WTERMSIG(raw)
-        self.finished_at = time.time()
-        if self._cancel_event.is_set():
-            self.state = CANCELLED
-        elif self.leader_exit is not None and self.leader_exit.get("kind") == "exit" \
-                and self.leader_exit.get("code") == 0:
-            self.state = SUCCEEDED
-        else:
-            self.state = FAILED
+                if os.WIFEXITED(raw_leader):
+                    self._proc.returncode = os.WEXITSTATUS(raw_leader)
+                elif os.WIFSIGNALED(raw_leader):
+                    self._proc.returncode = -os.WTERMSIG(raw_leader)
+
+        # Settle against every process of the group this service reaped, not
+        # just the leader.  Members whose status the service never obtained
+        # (only possible if their own parent reaped them) are reported but
+        # cannot be judged.
+        failed: list[dict] = []
+        reaped = 0
+        for pid, info in sorted(members.items()):
+            if info is None:
+                continue
+            reaped += 1
+            ok = info.get("kind") == "exit" and info.get("code") == 0
+            if not ok:
+                failed.append(
+                    {"pid": pid, "reason": exit_reason(info), "exit": info}
+                )
+
+        with self._snapshot_lock:
+            self.finished_at = time.time()
+            if self._cancel_event.is_set():
+                # Cancellation keeps its original rules: the terminal state is
+                # ``cancelled`` regardless of member exit codes (members exit
+                # non-zero on SIGTERM by design).  Per-member exit details
+                # remain visible under ``members``; nothing is blamed on a
+                # failed build because this build was cancelled, not failed.
+                self.failed_members = []
+                self.state = CANCELLED
+            elif reaped == 0:
+                self.failed_members = []
+                self.error = (
+                    "build failed: no group member exit status was recorded"
+                )
+                self.state = FAILED
+            elif failed:
+                self.failed_members = failed
+                self.error = "build failed: " + "; ".join(
+                    f"pid {m['pid']} {m['reason']}" for m in failed
+                )
+                self.state = FAILED
+            elif self.error is not None:
+                # The supervisor itself crashed earlier; never call that a
+                # success even if the group happened to exit 0.
+                self.state = FAILED
+            else:
+                self.failed_members = []
+                self.state = SUCCEEDED
+        self.reaper.discard_group(pgid)
         self._done_event.set()
         logger.info("build %s finished: %s", self.build_id, self.state)
 
@@ -354,23 +462,38 @@ class Build:
     def wait_done(self, timeout: Optional[float] = None) -> bool:
         return self._done_event.wait(timeout)
 
+    def member_snapshot(self) -> list[dict]:
+        with self._members_lock:
+            members = dict(self._members)
+        return [
+            {"pid": pid, "exit": info}
+            for pid, info in sorted(members.items())
+        ]
+
     def snapshot(self) -> dict:
-        return {
-            "build_id": self.build_id,
-            "scenario": self.scenario,
-            "command": self.command,
-            "state": self.state,
-            "pid": self.pid,
-            "pgid": self.pgid,
-            "started_at": self.started_at,
-            "finished_at": self.finished_at,
-            "duration_seconds": (
-                round((self.finished_at or time.time()) - (self.started_at or 0.0), 3)
-            ),
-            "leader_exit": self.leader_exit,
-            "error": self.error,
-            "cancellation": _cancel_snapshot(self.cancel),
-        }
+        with self._snapshot_lock:
+            return {
+                "build_id": self.build_id,
+                "scenario": self.scenario,
+                "command": self.command,
+                "state": self.state,
+                "pid": self.pid,
+                "pgid": self.pgid,
+                "started_at": self.started_at,
+                "finished_at": self.finished_at,
+                "duration_seconds": (
+                    round(
+                        (self.finished_at or time.time())
+                        - (self.started_at or 0.0),
+                        3,
+                    )
+                ),
+                "leader_exit": self.leader_exit,
+                "members": self.member_snapshot(),
+                "failed_members": list(self.failed_members),
+                "error": self.error,
+                "cancellation": _cancel_snapshot(self.cancel),
+            }
 
 
 def _cancel_snapshot(info: Optional[CancellationInfo]) -> Optional[dict]:
@@ -383,6 +506,7 @@ def _cancel_snapshot(info: Optional[CancellationInfo]) -> Optional[dict]:
         "force_killed_at": info.force_killed_at,
         "forced": info.forced,
         "note": info.note,
+        "log_streams_closed": info.log_streams_closed,
     }
 
 

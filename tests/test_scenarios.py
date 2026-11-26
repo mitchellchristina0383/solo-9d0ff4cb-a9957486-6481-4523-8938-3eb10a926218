@@ -4,6 +4,8 @@ The sample worker is a real subprocess tree; these tests exercise genuine
 SIGTERM/SIGKILL behaviour, /proc group liveness and pipe EOF handling.
 Grace periods are deliberately short to keep the suite fast.
 """
+import os
+import signal
 import time
 
 from conftest import _wait_state
@@ -11,7 +13,8 @@ from conftest import _wait_state
 TERMINAL = {"succeeded", "failed", "cancelled"}
 
 
-def start(client, build_id, scenarios=None, grace=0.8, duration=60.0):
+def start(client, build_id, scenarios=None, grace=0.8, duration=60.0,
+          child_exit_code=0):
     resp = client.post(
         "/builds",
         json={
@@ -19,6 +22,7 @@ def start(client, build_id, scenarios=None, grace=0.8, duration=60.0):
             "scenarios": scenarios or [],
             "grace_seconds": grace,
             "duration": duration,
+            "child_exit_code": child_exit_code,
         },
     )
     assert resp.status_code == 201, resp.text
@@ -203,6 +207,12 @@ def test_cancel_unknown_and_duplicate_id(client, build_id):
         "/builds", json={"build_id": build_id + "x", "scenarios": ["nope"]}
     )
     assert bad.status_code == 422
+    # child_exit_code only makes sense for the scenario that spawns a child.
+    bad_child = client.post(
+        "/builds",
+        json={"build_id": build_id + "y", "scenarios": [], "child_exit_code": 4},
+    )
+    assert bad_child.status_code == 422
 
 
 def test_cancel_after_finish_returns_terminal_state(client, build_id):
@@ -211,3 +221,130 @@ def test_cancel_after_finish_returns_terminal_state(client, build_id):
     resp = client.post(f"/builds/{build_id}/cancel")
     # A finished build stays finished; no state corruption.
     assert resp.json()["state"] == "succeeded"
+
+
+def _wait_for_child_ready(client, build_id, timeout=8.0):
+    """Wait until both the leader and its spawned child printed READY."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        text = client.get(
+            f"/builds/{build_id}/logs?stream=stdout"
+        ).json()["stdout"]["text"]
+        if text.count("READY") >= 2 and "main process exiting now" in text:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"build {build_id} child never became ready")
+
+
+def test_main_exits_early_child_zero_succeeds(client, build_id):
+    """Leader exits 0 early; the whole group ending 0 means succeeded."""
+    start(
+        client, build_id, scenarios=["main-exits-early"], duration=0.8
+    )
+    _wait_for_child_ready(client, build_id)
+    mid = client.get(f"/builds/{build_id}").json()
+    assert mid["state"] == "running", "build must stay running while child lives"
+    snap = _wait_state(client, build_id, "succeeded", timeout=15.0)
+    assert snap["cancellation"] is None
+    assert snap["leader_exit"] == {"kind": "exit", "code": 0}
+    # Both the leader and the long-lived child are accounted for.
+    assert len(snap["members"]) == 2
+    assert all(m["exit"]["code"] == 0 for m in snap["members"])
+    assert snap["failed_members"] == []
+    logs = client.get(f"/builds/{build_id}/logs").json()
+    assert "main process exiting now" in logs["stdout"]["text"]
+    # Output written by the child *after* the leader exited is still captured,
+    # and the terminal state waited for it (the final line is in the tail).
+    assert "child work finished" not in logs["stdout"]["text"]
+    assert "build exiting with code 0" in logs["stdout"]["text"]
+
+
+def test_main_exits_early_child_nonzero_fails(client, build_id):
+    """A non-zero child exit fails the build even though the leader exited 0."""
+    start(
+        client,
+        build_id,
+        scenarios=["main-exits-early"],
+        duration=0.8,
+        child_exit_code=7,
+    )
+    _wait_for_child_ready(client, build_id)
+    snap = _wait_state(client, build_id, "failed", timeout=15.0)
+    assert snap["leader_exit"] == {"kind": "exit", "code": 0}
+    assert snap["cancellation"] is None
+    # The offending member is identified by PID with its exit reason.
+    failed = snap["failed_members"]
+    assert len(failed) == 1
+    member = failed[0]
+    assert member["pid"] != snap["pid"], "the leader exited 0; the child failed"
+    assert member["exit"] == {"kind": "exit", "code": 7}
+    assert "exit code 7" in member["reason"]
+    assert str(member["pid"]) in snap["error"]
+    assert "exit code 7" in snap["error"]
+    # The query result exposes it without re-deriving anything from logs.
+    detail = client.get(f"/builds/{build_id}").json()
+    assert detail["state"] == "failed"
+    assert detail["failed_members"] == failed
+    logs = client.get(f"/builds/{build_id}/logs").json()
+    assert "child work finished; exiting with code 7" in logs["stderr"]["text"]
+
+
+def test_group_member_killed_by_signal_fails(client, build_id):
+    """Signal-terminated member (not by cancel) is a failure with its reason."""
+    start(client, build_id, scenarios=["main-exits-early"], duration=30.0)
+    _wait_for_child_ready(client, build_id)
+    snap = client.get(f"/builds/{build_id}").json()
+    leader = snap["pid"]
+    child = next(m["pid"] for m in snap["members"] if m["pid"] != leader)
+    os.kill(child, signal.SIGKILL)
+    snap = _wait_state(client, build_id, "failed", timeout=15.0)
+    assert snap["cancellation"] is None
+    failed = snap["failed_members"]
+    assert len(failed) == 1
+    assert failed[0]["pid"] == child
+    assert failed[0]["exit"]["kind"] == "signal"
+    assert failed[0]["exit"]["signal"] == signal.SIGKILL
+    assert "SIGKILL" in failed[0]["reason"]
+    assert "pid " + str(child) in snap["error"]
+
+
+def test_parallel_builds_settle_independently(client, build_id):
+    """Each build settles against its own group, even when run side by side."""
+    ok_id, bad_id = build_id + "-ok", build_id + "-bad"
+    start(client, ok_id, scenarios=["main-exits-early"], duration=1.0)
+    start(
+        client, bad_id, scenarios=["main-exits-early"], duration=1.2,
+        child_exit_code=5,
+    )
+    _wait_for_child_ready(client, ok_id)
+    _wait_for_child_ready(client, bad_id)
+    ok = _wait_state(client, ok_id, {"succeeded", "failed"}, timeout=20.0)
+    bad = _wait_state(client, bad_id, {"succeeded", "failed"}, timeout=20.0)
+    assert ok["state"] == "succeeded"
+    assert bad["state"] == "failed"
+    assert bad["failed_members"][0]["pid"] != bad["pid"]
+    # The failure of one build must not leak into the other's settlement.
+    assert ok["failed_members"] == []
+    assert all(m["exit"]["code"] == 0 for m in ok["members"])
+
+
+def test_cancel_keeps_original_rules_with_failing_child(client, build_id):
+    """Cancellation still ends as ``cancelled`` regardless of member codes."""
+    start(
+        client,
+        build_id,
+        scenarios=["main-exits-early"],
+        duration=60.0,
+        child_exit_code=7,
+        grace=1.0,
+    )
+    _wait_for_child_ready(client, build_id)
+    client.post(f"/builds/{build_id}/cancel")
+    snap = _wait_state(client, build_id, "cancelled", timeout=15.0)
+    assert snap["cancellation"]["forced"] is False
+    assert snap["cancellation"]["notified_at"] is not None
+    # Cancellation is a terminal outcome of its own; no failure is reported.
+    assert snap["failed_members"] == []
+    assert snap["error"] is None
+    logs = client.get(f"/builds/{build_id}/logs").json()
+    assert "teardown error" in logs["stderr"]["text"]

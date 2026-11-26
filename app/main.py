@@ -10,7 +10,6 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from .build import (
-    CANCELLED,
     TERMINAL_STATES,
     Build,
     BuildManager,
@@ -38,6 +37,16 @@ class StartRequest(BaseModel):
     )
     duration: float = Field(default=60.0, ge=0.1, le=3600.0)
     grace_seconds: float = Field(default=DEFAULT_GRACE, ge=0.0, le=MAX_GRACE)
+    child_exit_code: int = Field(
+        default=0,
+        ge=0,
+        le=255,
+        description=(
+            "With main-exits-early: the spawned child exits with this code "
+            "when its work finishes. A non-zero code must make the build fail "
+            "even though the leader already exited 0."
+        ),
+    )
     build_id: Optional[str] = Field(default=None, max_length=64)
 
 
@@ -54,6 +63,13 @@ def _build_command(req: StartRequest) -> list[str]:
         )
     cmd = [SCENARIO_FLAGS[s] for s in req.scenarios]
     cmd += ["--duration", str(req.duration)]
+    if req.child_exit_code:
+        if "main-exits-early" not in req.scenarios:
+            raise HTTPException(
+                status_code=422,
+                detail="child_exit_code requires the main-exits-early scenario",
+            )
+        cmd += ["--child-exit-code", str(req.child_exit_code)]
     return cmd
 
 
@@ -76,9 +92,12 @@ def create_app() -> FastAPI:
         version="1.0.0",
         description=(
             "Single-instance service that runs sample builds as process groups. "
-            "Cancel notifies the group (SIGTERM), waits a grace period, then "
-            "SIGKILLs survivors. State is only reported as cancelled once the "
-            "whole group exited and both log streams reached EOF."
+            "An uncancelled build succeeds only when every member of its group "
+            "exits 0; any non-zero or signal-terminated member fails the build "
+            "and is reported with its PID and exit reason. Cancel notifies the "
+            "group (SIGTERM), waits a grace period, then SIGKILLs survivors; "
+            "state is only reported as cancelled once the whole group exited "
+            "and both log streams reached EOF."
         ),
         lifespan=lifespan,
     )
@@ -139,6 +158,7 @@ def create_app() -> FastAPI:
                 "force_killed_at": info.force_killed_at,
                 "forced": info.forced,
                 "note": info.note,
+                "log_streams_closed": info.log_streams_closed,
             },
         }
 

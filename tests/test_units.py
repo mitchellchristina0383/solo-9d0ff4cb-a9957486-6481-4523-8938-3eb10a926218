@@ -10,7 +10,8 @@ if deps.is_dir():
     sys.path.insert(0, str(deps))
 
 from app.buffers import TailBuffer  # noqa: E402
-from app.procfs import group_alive, group_pids  # noqa: E402
+from app.procfs import group_alive, group_pids, pgid_of  # noqa: E402
+from app.reaper import Reaper, describe_status  # noqa: E402
 
 
 def test_tailbuffer_keeps_latest_bytes_within_limit():
@@ -91,3 +92,51 @@ def test_group_pids_unknown_group_is_empty():
     fake_pgid = 2_000_000
     assert group_pids(fake_pgid) == []
     assert group_alive(fake_pgid) is False
+
+
+def test_pgid_of_matches_new_session():
+    import subprocess
+    import time
+
+    p = subprocess.Popen(
+        [sys.executable, "-c", "import time;time.sleep(2)"],
+        start_new_session=True,
+    )
+    try:
+        assert pgid_of(p.pid) == p.pid
+    finally:
+        p.terminate()
+        p.wait(timeout=5)
+    assert pgid_of(p.pid) is None  # gone after reaping
+
+
+def test_reaper_attributes_statuses_by_process_group():
+    """Reaper records statuses per process group, keyed by PID.
+
+    The leader exits with 4 immediately; the reaper must still file that
+    status under the leader's group so a supervisor can settle against it.
+    """
+    import subprocess
+    import time
+
+    reaper = Reaper()
+    reaper.install()
+    try:
+        p = subprocess.Popen(
+            [sys.executable, "-c", "import sys;sys.exit(4)"],
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if p.pid in reaper.group_statuses(p.pid):
+                break
+            time.sleep(0.02)
+        statuses = reaper.group_statuses(p.pid)
+        assert p.pid in statuses
+        assert describe_status(statuses[p.pid]) == {"kind": "exit", "code": 4}
+        # The bookkeeping can be released once a supervisor settles.
+        reaper.discard_group(p.pid)
+        assert reaper.group_statuses(p.pid) == {}
+        assert reaper.exit_status(p.pid) is None
+    finally:
+        reaper.shutdown()
